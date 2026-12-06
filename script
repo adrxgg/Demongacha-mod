@@ -1,0 +1,429 @@
+// ==UserScript==
+// @name         DemonGacha Mod
+// @version      2.1
+// @description  Open packs, redeem codes, auto-claim gifts & quests, track invites.
+// @match        https://demongacha.com/*
+// @run-at       document-idle
+// @grant        none
+// ==/UserScript==
+
+(() => {
+  'use strict';
+  if (window.__dggLoaded) return;
+  window.__dggLoaded = true;
+
+  const LS = { cfg: 'dgg:cfg', stats: 'dgg:stats' };
+  const read = (k) => { try { return JSON.parse(localStorage.getItem(k)) || {}; } catch { return {}; } };
+  const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+  const cfg = Object.assign({ autoOpen: false, autoGift: true, autoQuest: true }, read(LS.cfg));
+  const stats = Object.assign({ packs: 0, cards: 0, rarity: {} }, read(LS.stats));
+  const CODES = ['onemorecode', '10thousand'];
+  let busy = false, packState = null, invite = null;
+
+  async function api(path, { method = 'GET', body } = {}) {
+    const res = await fetch(path, { method, credentials: 'same-origin', headers: body !== undefined ? { 'content-type': 'application/json' } : {}, body: body !== undefined ? JSON.stringify(body) : undefined });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) throw Object.assign(new Error(data?.error || `HTTP ${res.status}`), { status: res.status });
+    return data;
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const siteBusy = () => !!document.querySelector('.opening, .modal-bg') || document.documentElement.classList.contains('pack-open');
+  const total = () => (packState ? packState.packs + (packState.bonus || 0) : 0);
+
+  const old = document.getElementById('dgg-host');
+  if (old) old.remove();
+
+  const host = document.createElement('div');
+  host.id = 'dgg-host';
+  (document.body || document.documentElement).append(host);
+  const root = host.attachShadow({ mode: 'open' });
+
+  root.innerHTML = `<style>
+    :host{all:initial}
+    *{margin:0;padding:0;box-sizing:border-box}
+    .dgg-wrap{position:fixed;right:20px;bottom:20px;z-index:2147483000;font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;line-height:1.5;-webkit-font-smoothing:antialiased}
+    .dgg-wrap::before{transition:opacity .5s cubic-bezier(.23,1,.32,1),transform .5s cubic-bezier(.23,1,.32,1);content:'';position:absolute;inset:-40px;border-radius:50%;background:radial-gradient(circle at 50% 50%,rgba(251,191,36,.06) 0%,transparent 70%);filter:blur(40px);pointer-events:none;z-index:-1;animation:glowPulse 4s infinite alternate ease-in-out}
+    @keyframes glowPulse{0%{opacity:.4;transform:scale(.9)}100%{opacity:.8;transform:scale(1.1)}}
+    .mod-panel{width:360px;max-width:calc(100vw - 40px);background:rgba(15,17,27,.92);backdrop-filter:blur(20px) saturate(180%);-webkit-backdrop-filter:blur(20px) saturate(180%);border-radius:28px;box-shadow:0 40px 80px -20px rgba(0,0,0,.95),0 0 0 1px rgba(255,255,255,.04) inset,0 0 0 1px rgba(0,0,0,.7),0 0 80px rgba(251,191,36,.03);overflow:hidden;color:#eef2f6;display:flex;flex-direction:column;max-height:calc(100vh - 40px);transition:width .5s cubic-bezier(.23,1,.32,1),border-radius .5s cubic-bezier(.23,1,.32,1),box-shadow .5s cubic-bezier(.23,1,.32,1),background .5s cubic-bezier(.23,1,.32,1);animation:panelEntrance .8s cubic-bezier(.23,1,.32,1) backwards}
+    @keyframes panelEntrance{0%{opacity:0;transform:translateY(40px) scale(.96);filter:blur(8px)}100%{opacity:1;transform:translateY(0) scale(1);filter:blur(0)}}
+    .mod-panel:hover{box-shadow:0 50px 100px -20px rgba(0,0,0,.98),0 0 0 1px rgba(255,255,255,.06) inset,0 0 0 1px rgba(0,0,0,.8),0 0 100px rgba(251,191,36,.06)}
+    .panel-header{display:flex;align-items:center;gap:12px;padding:20px 24px 14px;border-bottom:1px solid rgba(255,255,255,.04);background:linear-gradient(145deg,rgba(251,191,36,.03) 0%,transparent 70%);cursor:grab;user-select:none;touch-action:none;flex:none;transition:all .5s cubic-bezier(.23,1,.32,1);position:relative;overflow:hidden}
+    .panel-header::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(251,191,36,.03),transparent);transform:translateX(-100%);animation:shimmer 6s infinite ease-in-out;pointer-events:none}
+    @keyframes shimmer{0%,100%{transform:translateX(-100%)}30%,70%{transform:translateX(100%)}}
+    .panel-header:active{cursor:grabbing}
+    .panel-header:hover{background:linear-gradient(145deg,rgba(251,191,36,.06) 0%,transparent 70%);border-bottom-color:rgba(251,191,36,.12)}
+    .status-dot{width:9px;height:9px;border-radius:50%;background:#fbbf24;box-shadow:0 0 14px #fbbf24,0 0 6px #fbbf24;animation:pulse-dot 2.8s infinite ease-in-out;flex-shrink:0;transition:all .4s ease}
+    @keyframes pulse-dot{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 14px #fbbf24,0 0 6px #fbbf24}50%{opacity:.5;transform:scale(.7);box-shadow:0 0 6px #fbbf24,0 0 2px #fbbf24}}
+    .panel-header h1{font-size:13px;font-weight:700;letter-spacing:.12em;text-transform:uppercase;color:#fbbf24;text-shadow:0 0 30px rgba(251,191,36,.25);flex:1;min-width:0;transition:all .5s cubic-bezier(.23,1,.32,1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .panel-header:hover h1{text-shadow:0 0 40px rgba(251,191,36,.4)}
+    .collapse-btn{background:transparent;border:none;color:#6b7280;font-size:22px;font-weight:300;line-height:1;width:32px;height:32px;border-radius:10px;display:flex;align-items:center;justify-content:center;cursor:pointer;transition:all .3s cubic-bezier(.23,1,.32,1);padding-bottom:2px;font-family:inherit;position:relative;z-index:2;flex-shrink:0}
+    .collapse-btn:hover{background:rgba(255,255,255,.06);color:#fbbf24;transform:rotate(180deg)}
+    .collapse-btn:active{transform:scale(.85)}
+    .panel-body{padding:20px 24px 22px;display:flex;flex-direction:column;gap:22px;overflow-y:auto;scrollbar-width:thin;scrollbar-color:#2a2e45 transparent;transition:max-height .5s cubic-bezier(.23,1,.32,1),opacity .4s ease,padding .4s ease,gap .4s ease;max-height:800px;opacity:1;animation:bodyFadeIn .6s .2s backwards}
+    @keyframes bodyFadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+    .dgg-wrap.collapsed .panel-body{max-height:0;padding-top:0;padding-bottom:0;opacity:0;overflow:hidden;gap:0}
+    .dgg-wrap.collapsed::before{animation:none;opacity:0;transform:scale(.5)}
+    .dgg-wrap.collapsed .mod-panel{width:200px;border-radius:40px;background:rgba(12,14,22,.95);box-shadow:0 12px 32px -6px rgba(0,0,0,.9),0 0 0 1px rgba(255,255,255,.05) inset,0 0 0 1px rgba(0,0,0,.8),0 0 40px rgba(251,191,36,.06)}
+    .dgg-wrap.collapsed .panel-header{padding:8px 14px;cursor:pointer;border-bottom-color:transparent;background:transparent;height:40px;min-height:40px;max-height:40px;gap:8px}
+    .dgg-wrap.collapsed .panel-header::after{display:none}
+    .dgg-wrap.collapsed .status-dot{width:7px;height:7px;box-shadow:0 0 10px #fbbf24,0 0 4px #fbbf24}
+    .dgg-wrap.collapsed .panel-header h1{font-size:10.5px;letter-spacing:.08em;text-shadow:0 0 16px rgba(251,191,36,.2)}
+    .dgg-wrap.collapsed .collapse-btn{width:24px;height:24px;font-size:16px;border-radius:8px;color:#8b8fa3}
+    .dgg-wrap.collapsed .collapse-btn:hover{background:rgba(251,191,36,.1);color:#fbbf24;transform:rotate(180deg) scale(1.1)}
+    .panel-body::-webkit-scrollbar,.log::-webkit-scrollbar{width:4px}
+    .panel-body::-webkit-scrollbar-track,.log::-webkit-scrollbar-track{background:transparent}
+    .panel-body::-webkit-scrollbar-thumb,.log::-webkit-scrollbar-thumb{background:#2a2e45;border-radius:10px}
+    .packs-card{display:flex;align-items:center;justify-content:space-between;background:linear-gradient(135deg,rgba(251,191,36,.06) 0%,rgba(251,191,36,.02) 100%);border:1px solid rgba(251,191,36,.12);border-radius:18px;padding:18px 20px;transition:all .4s cubic-bezier(.23,1,.32,1);position:relative;overflow:hidden}
+    .packs-card::before{content:'';position:absolute;inset:0;background:radial-gradient(circle at 30% 50%,rgba(251,191,36,.04),transparent 70%);opacity:0;transition:opacity .5s ease}
+    .packs-card:hover{border-color:rgba(251,191,36,.3);background:linear-gradient(135deg,rgba(251,191,36,.09) 0%,rgba(251,191,36,.03) 100%);transform:translateY(-2px);box-shadow:0 8px 24px -6px rgba(0,0,0,.6),0 0 30px rgba(251,191,36,.04)}
+    .packs-card:hover::before{opacity:1}
+    .packs-label{display:flex;flex-direction:column;gap:2px;position:relative;z-index:1}
+    .packs-label .k{font-size:10px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:#8b8fa3;transition:color .3s ease}
+    .packs-card:hover .packs-label .k{color:#a8adc4}
+    .packs-label .cap{font-size:11px;font-weight:400;color:#5e6278}
+    .packs-value{display:flex;align-items:baseline;gap:6px;position:relative;z-index:1}
+    .packs-value .n{font-size:28px;font-weight:700;color:#fbbf24;letter-spacing:-.02em;line-height:1;transition:all .4s cubic-bezier(.23,1,.32,1);display:inline-block}
+    .packs-card:hover .packs-value .n{text-shadow:0 0 30px rgba(251,191,36,.4);transform:scale(1.05)}
+    .packs-value .bonus{font-size:12px;font-weight:600;color:#4ade80;background:rgba(74,222,128,.1);padding:2px 8px;border-radius:30px;line-height:1.4;animation:bonusPop .5s cubic-bezier(.23,1,.32,1)}
+    .packs-value .bonus:empty{display:none}
+    @keyframes bonusPop{0%{transform:scale(.6);opacity:0}60%{transform:scale(1.15)}100%{transform:scale(1);opacity:1}}
+    .packs-value .n.flip{animation:numberFlip .5s cubic-bezier(.23,1,.32,1)}
+    @keyframes numberFlip{0%{transform:rotateX(90deg) scale(.8);opacity:.3}60%{transform:rotateX(-8deg) scale(1.05)}100%{transform:rotateX(0) scale(1);opacity:1}}
+    .btn{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;padding:13px 20px;border-radius:14px;font-family:inherit;font-size:13px;font-weight:600;letter-spacing:.01em;cursor:pointer;transition:all .3s cubic-bezier(.23,1,.32,1);border:none;background:transparent;color:#eef2f6;text-align:center;position:relative;outline:none;overflow:hidden}
+    .btn:active{transform:scale(.97)}
+    .btn-primary{background:linear-gradient(135deg,#fbbf24 0%,#f59e0b 40%,#d97706 100%);color:#1a1204;font-weight:700;font-size:14px;padding:15px 20px;box-shadow:0 8px 28px -6px rgba(251,191,36,.35),0 2px 6px rgba(0,0,0,.5);transition:all .35s cubic-bezier(.23,1,.32,1)}
+    .btn-primary::before{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.2),transparent);transform:translateX(-100%);transition:transform .6s ease}
+    .btn-primary:hover::before{transform:translateX(100%)}
+    .btn-primary::after{content:'';position:absolute;inset:0;background:linear-gradient(180deg,rgba(255,255,255,.25) 0%,transparent 60%);border-radius:inherit;pointer-events:none}
+    .btn-primary:hover:not(:disabled):not(.is-disabled){transform:translateY(-2px) scale(1.01);box-shadow:0 16px 40px -8px rgba(251,191,36,.55),0 4px 12px rgba(0,0,0,.6)}
+    .btn-primary:active:not(:disabled):not(.is-disabled){transform:translateY(0) scale(.98);box-shadow:0 4px 12px -4px rgba(251,191,36,.4)}
+    .btn-primary:disabled,.btn-primary.is-disabled{opacity:.35;cursor:not-allowed;filter:saturate(.3);transform:none;box-shadow:none}
+    .btn-secondary{background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06);color:#cbd5e1;font-weight:500;font-size:12.5px;padding:11px 18px;border-radius:12px}
+    .btn-secondary::before{content:'';position:absolute;inset:0;background:radial-gradient(circle at var(--mx,50%) var(--my,50%),rgba(251,191,36,.08),transparent 60%);opacity:0;transition:opacity .4s ease}
+    .btn-secondary:hover::before{opacity:1}
+    .btn-secondary:hover{background:rgba(255,255,255,.07);border-color:rgba(251,191,36,.35);color:#fbbf24;transform:translateY(-2px);box-shadow:0 6px 20px -6px rgba(0,0,0,.5)}
+    .btn-secondary:active{transform:translateY(0) scale(.97)}
+    .btn-small{padding:10px 16px;font-size:12px;border-radius:10px}
+    .section-label{font-size:10px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;color:#6d7189;margin-bottom:-6px;padding-left:2px;position:relative;align-self:flex-start}
+    .section-label::after{content:'';position:absolute;bottom:-2px;left:2px;width:0;height:1px;background:#fbbf24;transition:width .4s cubic-bezier(.23,1,.32,1)}
+    .section-label:hover::after{width:calc(100% - 4px)}
+    .input-field{width:100%;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.06);border-radius:12px;color:#f1f5f9;padding:13px 18px;font-family:inherit;font-size:13px;transition:all .35s cubic-bezier(.23,1,.32,1);outline:none}
+    .input-field::placeholder{color:#4a4e66;font-weight:400;transition:color .3s ease}
+    .input-field:focus{border-color:#fbbf24;background:rgba(251,191,36,.04);box-shadow:0 0 0 4px rgba(251,191,36,.08),0 0 30px rgba(251,191,36,.05);transform:translateY(-1px)}
+    .input-field:focus::placeholder{color:#6b7280}
+    .input-field:hover:not(:focus){border-color:rgba(255,255,255,.14);background:rgba(255,255,255,.04)}
+    .divider{height:1px;background:linear-gradient(90deg,transparent,rgba(255,255,255,.07) 50%,transparent);margin:2px 0;position:relative;overflow:hidden;flex:none}
+    .divider::after{content:'';position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(251,191,36,.15),transparent);transform:translateX(-100%);animation:dividerShimmer 5s infinite ease-in-out}
+    @keyframes dividerShimmer{0%,100%{transform:translateX(-100%)}40%,60%{transform:translateX(100%)}}
+    .stack{display:flex;flex-direction:column;gap:10px}
+    .invite-row{display:flex;align-items:center;gap:12px;padding:8px 0;transition:transform .3s ease}
+    .invite-row:hover{transform:translateX(2px)}
+    .invite-label{display:flex;align-items:center;gap:8px;font-size:12.5px;color:#9ca3af;transition:color .3s ease}
+    .invite-row:hover .invite-label{color:#cbd5e1}
+    .invite-label .friend-icon{font-size:17px;opacity:.7;transition:all .3s ease}
+    .invite-row:hover .friend-icon{opacity:1;transform:scale(1.15)}
+    .invite-value{font-weight:700;color:#fbbf24;font-size:13px;letter-spacing:.02em;background:rgba(251,191,36,.08);padding:4px 14px;border-radius:30px;border:1px solid rgba(251,191,36,.1);transition:all .3s cubic-bezier(.23,1,.32,1)}
+    .invite-row:hover .invite-value{background:rgba(251,191,36,.14);border-color:rgba(251,191,36,.3);box-shadow:0 0 20px rgba(251,191,36,.1)}
+    .btn-copy{margin-left:auto;background:transparent;border:1px solid transparent;font-size:11.5px;font-weight:500;color:#6b7280;padding:7px 16px;border-radius:30px;cursor:pointer;transition:all .3s cubic-bezier(.23,1,.32,1);font-family:inherit}
+    .btn-copy:hover{color:#fbbf24;background:rgba(251,191,36,.06);border-color:rgba(251,191,36,.2);transform:translateY(-1px)}
+    .btn-copy:active{transform:scale(.95)}
+    .toggle-group{display:flex;flex-direction:column;gap:14px;padding:4px 0}
+    .toggle{display:flex;align-items:center;gap:14px;cursor:pointer;font-size:13px;color:#b9c0d4;user-select:none;transition:color .3s ease,transform .3s cubic-bezier(.23,1,.32,1);padding:2px 0}
+    .toggle:hover{color:#f1f5f9;transform:translateX(3px)}
+    .toggle input{position:absolute;opacity:0;width:0;height:0;pointer-events:none}
+    .toggle .track{position:relative;flex:none;width:42px;height:24px;border-radius:30px;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.06);transition:all .4s cubic-bezier(.23,1,.32,1);box-shadow:inset 0 2px 4px rgba(0,0,0,.2)}
+    .toggle .track::after{content:'';position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#9ca3af;transition:all .4s cubic-bezier(.34,1.56,.64,1);box-shadow:0 2px 6px rgba(0,0,0,.5)}
+    .toggle input:checked + .track{background:rgba(251,191,36,.18);border-color:rgba(251,191,36,.45);box-shadow:inset 0 2px 4px rgba(0,0,0,.3),0 0 20px rgba(251,191,36,.1)}
+    .toggle input:checked + .track::after{transform:translateX(18px);background:#fbbf24;box-shadow:0 0 16px rgba(251,191,36,.7),0 2px 6px rgba(0,0,0,.5)}
+    .toggle:active .track::after{width:22px}
+    .toggle input:checked:active + .track::after{transform:translateX(14px);width:22px}
+    .status{font-size:12px;color:#9ca3af;min-height:38px;padding:11px 16px;border-radius:12px;background:rgba(255,255,255,.02);border:1px solid rgba(255,255,255,.04);transition:all .4s cubic-bezier(.23,1,.32,1);display:flex;align-items:center;line-height:1.4;position:relative;overflow:hidden;flex:none}
+    .status::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;background:currentColor;opacity:.5;border-radius:3px 0 0 3px}
+    .status.ok{color:#4ade80;background:rgba(74,222,128,.05);border-color:rgba(74,222,128,.15)}
+    .status.warn{color:#fbbf24;background:rgba(251,191,36,.05);border-color:rgba(251,191,36,.15)}
+    .status.err{color:#f87171;background:rgba(248,113,113,.05);border-color:rgba(248,113,113,.15)}
+    .status.ok::before,.status.warn::before,.status.err::before{opacity:1}
+    .log{display:flex;flex-direction:column;gap:4px;font-size:11px;color:#6b7280;max-height:64px;overflow-y:auto;padding-right:6px;scrollbar-width:thin;scrollbar-color:#2a2e45 transparent;flex:none}
+    .log div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.7;animation:logEntry .4s cubic-bezier(.23,1,.32,1) both;transition:color .3s ease}
+    .log div:hover{color:#9ca3af}
+    @keyframes logEntry{from{opacity:0;transform:translateX(-8px)}to{opacity:1;transform:translateX(0)}}
+.pull{display:flex;flex-direction:column;gap:6px;max-height:156px;overflow-y:auto;padding-right:4px;scrollbar-width:thin;scrollbar-color:#2a2e45 transparent;flex:none}
+    .pull::-webkit-scrollbar{width:4px}.pull::-webkit-scrollbar-thumb{background:#2a2e45;border-radius:10px}
+    .pull .empty,.pull .more{font-size:11.5px;color:#5e6278;padding:2px}
+    .card-row{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:12px;background:rgba(255,255,255,.03);border:1px solid rgba(255,255,255,.05);font-size:12px;animation:logEntry .4s cubic-bezier(.23,1,.32,1) both;flex:none}
+    .card-row img{width:38px;height:24px;object-fit:cover;border-radius:5px;flex:none}
+    .card-row .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e5e7eb}
+    .card-row .tag{font-size:9.5px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:#fbbf24;background:rgba(251,191,36,.08);padding:2px 8px;border-radius:30px;flex:none}
+    .card-row .tag.holo{color:#c4b5fd;background:rgba(167,139,250,.12)}
+    .card-row .tag.new{color:#4ade80;background:rgba(74,222,128,.1)}
+    .card-row.top{border-color:rgba(251,191,36,.4);background:rgba(251,191,36,.06);box-shadow:0 0 20px rgba(251,191,36,.08)}
+    .tally{font-size:11px;color:#6b7280;margin-top:-10px;min-height:0}
+    .tally:empty{display:none}
+    .footer{display:flex;align-items:center;justify-content:space-between;font-size:11px;color:#5e6278;padding-top:8px;border-top:1px solid rgba(255,255,255,.04);margin-top:4px;transition:border-color .3s ease;flex:none}
+    .footer:hover{border-top-color:rgba(251,191,36,.1)}
+    .footer b{color:#fbbf24;font-weight:600;letter-spacing:.03em;transition:text-shadow .3s ease}
+    .footer:hover b{text-shadow:0 0 20px rgba(251,191,36,.3)}
+  </style>`;
+
+  const wrap = document.createElement('div');
+  wrap.className = 'dgg-wrap collapsed'; // starts closed
+  wrap.innerHTML = `
+    <div class="mod-panel">
+      <div class="panel-header"><span class="status-dot"></span><h1>DemonGacha Mod</h1><button class="collapse-btn" title="Expand">+</button></div>
+      <div class="panel-body">
+        <div class="packs-card">
+          <div class="packs-label"><span class="k">Stored packs</span><span class="cap"></span></div>
+          <div class="packs-value"><span class="n">–</span><span class="bonus"></span></div>
+        </div>
+        <button class="btn btn-primary go">Open packs</button>
+
+        <div class="section-label">Last pull</div>
+        <div class="pull"><div class="empty">Open a pack to see your cards here.</div></div>
+        <div class="tally"></div>
+
+        <div class="divider"></div>
+        <div class="section-label">Codes</div>
+        <div class="stack">
+          <button class="btn btn-secondary btn-small all-codes">Redeem known codes</button>
+          <input class="input-field code" type="text" placeholder="Custom code" maxlength="32" autocomplete="off" spellcheck="false">
+          <button class="btn btn-secondary btn-small one-code">Redeem this code</button>
+        </div>
+
+        <div class="invite-row">
+          <span class="invite-label"><span class="friend-icon">👥</span> Friends</span>
+          <span class="invite-value slot">–</span>
+          <button class="btn-copy copy">Copy link</button>
+        </div>
+
+        <div class="divider"></div>
+        <div class="section-label">Automation</div>
+        <div class="toggle-group">
+          <label class="toggle"><input type="checkbox" data-k="autoOpen"><span class="track"></span><span class="txt">Auto-open new packs</span></label>
+          <label class="toggle"><input type="checkbox" data-k="autoGift"><span class="track"></span><span class="txt">Auto-claim reindeer gifts</span></label>
+          <label class="toggle"><input type="checkbox" data-k="autoQuest"><span class="track"></span><span class="txt">Auto-claim quest packs</span></label>
+        </div>
+
+        <div class="divider"></div>
+        <div class="status">Ready.</div>
+        <div class="log"></div>
+        <div class="footer"><span class="stats"></span></div>
+      </div>
+    </div>`;
+  root.append(wrap);
+
+  const q = (s) => wrap.querySelector(s);
+  const codeIn = q('.code'), goBtn = q('.go'), statusEl = q('.status'), logEl = q('.log'), statsEl = q('.stats');
+  const status = (m, k = '') => { statusEl.textContent = m; statusEl.className = 'status ' + k; };
+  const log = (m) => { const d = document.createElement('div'); d.textContent = `${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} · ${m}`; logEl.prepend(d); while (logEl.children.length > 20) logEl.lastChild.remove(); };
+  const paint = () => { statsEl.textContent = `${stats.packs} packs · ${stats.cards} cards`; save(LS.stats, stats); };
+  const paintStored = () => {
+    if (!packState) return;
+    const nEl = q('.n'), nv = String(packState.packs);
+    if (nEl.textContent !== nv) {
+      const first = nEl.textContent === '–';
+      nEl.textContent = nv;
+      if (!first) { nEl.classList.remove('flip'); void nEl.offsetWidth; nEl.classList.add('flip'); }
+    }
+    q('.cap').textContent = packState.cap != null ? `max ${packState.cap}` : '';
+    q('.bonus').textContent = packState.bonus ? `+${packState.bonus} bonus` : '';
+    goBtn.classList.toggle('is-disabled', total() < 1);
+  };
+  paint();
+
+  for (const b of wrap.querySelectorAll('.toggle input')) {
+    b.checked = !!cfg[b.dataset.k];
+    b.addEventListener('change', () => { cfg[b.dataset.k] = b.checked; save(LS.cfg, cfg); });
+  }
+  function toggleCollapse() {
+    const c = wrap.classList.toggle('collapsed');
+    const b = q('.collapse-btn');
+    b.textContent = c ? '+' : '–';
+    b.title = c ? 'Expand' : 'Minimize';
+  }
+  q('.collapse-btn').addEventListener('click', toggleCollapse);
+
+  // Cursor-follow glow on secondary buttons
+  for (const b of wrap.querySelectorAll('.btn-secondary')) {
+    b.addEventListener('pointermove', (e) => {
+      const r = b.getBoundingClientRect();
+      b.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+      b.style.setProperty('--my', (e.clientY - r.top) + 'px');
+    });
+  }
+
+  // Drag the panel by its header
+  (() => {
+    const hd = q('.panel-header');
+    let sx = 0, sy = 0, ox = 0, oy = 0, dragging = false, moved = false;
+    hd.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('.collapse-btn')) return;
+      const r = wrap.getBoundingClientRect();
+      dragging = true; moved = false; sx = e.clientX; sy = e.clientY; ox = r.left; oy = r.top;
+      hd.setPointerCapture(e.pointerId);
+    });
+    hd.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      if (Math.abs(e.clientX - sx) + Math.abs(e.clientY - sy) > 4) moved = true;
+      if (!moved) return;
+      const r = wrap.getBoundingClientRect();
+      const x = Math.min(Math.max(0, ox + e.clientX - sx), window.innerWidth - r.width);
+      const y = Math.min(Math.max(0, oy + e.clientY - sy), window.innerHeight - r.height);
+      wrap.style.left = x + 'px'; wrap.style.top = y + 'px';
+      wrap.style.right = 'auto'; wrap.style.bottom = 'auto';
+    });
+    const end = () => { dragging = false; };
+    hd.addEventListener('pointerup', (e) => {
+      const was = dragging; end();
+      if (was && !moved && wrap.classList.contains('collapsed') && !e.target.closest('.collapse-btn')) toggleCollapse();
+    });
+    hd.addEventListener('pointercancel', end);
+  })();
+
+  // ── Card display (field names are best-effort guesses; raw data is on window.demongachaLast) ──
+  const ORDER = ['apex', 'mythic', 'legendary', 'epic', 'rare', 'uncommon', 'common'];
+  const pick = (o, keys) => { for (const k of keys) { const v = k.split('.').reduce((a, p) => (a == null ? a : a[p]), o); if (v != null && v !== '') return v; } };
+  const cardInfo = (c) => {
+    if (c == null || typeof c !== 'object') return { name: String(c ?? 'Card'), rarity: '', img: '', holo: false, isNew: false, rank: '', creator: '' };
+    const r = pick(c, ['tier', 'acqTier', 'rarity', 'rarityName']);
+    const img = pick(c, ['thumb', 'thumbnail', 'thumbnailUrl', 'image', 'imageUrl', 'img', 'level.thumbnail']);
+    const rank = pick(c, ['rank', 'position', 'level.position', 'level.rank']);
+    const creator = pick(c, ['creator', 'publisher', 'author', 'level.publisher', 'level.creator']);
+    return {
+      holo: !!pick(c, ['holo', 'isHolo', 'foil', 'holographic']),
+      isNew: !!pick(c, ['isNew', 'new', 'newCard', 'firstCopy']),
+      rank: rank != null && typeof rank !== 'object' ? String(rank) : '',
+      creator: creator != null && typeof creator !== 'object' ? String(creator) : '',
+      name: String(pick(c, ['name', 'title', 'levelName', 'level.name', 'level', 'cardName', 'id']) ?? 'Card'),
+      rarity: r != null && typeof r !== 'object' ? String(r) : '',
+      img: typeof img === 'string' && /^https?:\/\//.test(img) ? img : '',
+    };
+  };
+  const rarityIdx = (r) => { const i = ORDER.indexOf(r.toLowerCase()); return i < 0 ? 99 : i; };
+  function showPull(cards) {
+    const box = q('.pull');
+    box.textContent = '';
+    if (!cards.length) { const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'No cards returned.'; box.append(e); return; }
+    const infos = cards.map(cardInfo).map((x, i) => ({ ...x, i }));
+    infos.sort((a, b) => rarityIdx(a.rarity) - rarityIdx(b.rarity) || a.i - b.i);
+    for (const x of infos) if (x.rarity) stats.rarity[x.rarity] = (stats.rarity[x.rarity] || 0) + 1;
+    infos.slice(0, 50).forEach((x, n) => {
+      const row = document.createElement('div');
+      row.className = 'card-row' + (n === 0 && rarityIdx(x.rarity) < 99 ? ' top' : '');
+      if (x.img) { const im = document.createElement('img'); im.referrerPolicy = 'no-referrer'; im.src = x.img; im.alt = ''; im.loading = 'lazy'; row.append(im); }
+      const nm = document.createElement('span'); nm.className = 'nm';
+      nm.textContent = (x.rank ? `#${x.rank} ` : '') + x.name;
+      nm.title = x.name + (x.creator ? ` by ${x.creator}` : ''); row.append(nm);
+      if (x.holo) { const h = document.createElement('span'); h.className = 'tag holo'; h.textContent = '✦ holo'; row.append(h); }
+      if (x.isNew) { const w = document.createElement('span'); w.className = 'tag new'; w.textContent = 'new'; row.append(w); }
+      if (x.rarity) { const t = document.createElement('span'); t.className = 'tag'; t.textContent = x.rarity; row.append(t); }
+      box.append(row);
+    });
+    if (infos.length > 50) { const m = document.createElement('div'); m.className = 'more'; m.textContent = `+${infos.length - 50} more`; box.append(m); }
+    const t = Object.entries(stats.rarity).sort((a, b) => rarityIdx(a[0]) - rarityIdx(b[0]) || b[1] - a[1]);
+    q('.tally').textContent = t.length ? t.map(([k, v]) => `${k} ${v}`).join(' · ') : '';
+    save(LS.stats, stats);
+  }
+
+  async function refresh() {
+    try { packState = await api('/api/packs'); paintStored(); }
+    catch (e) { if (e.status === 401 && !busy) status('Not logged in.', 'warn'); }
+  }
+  async function loadInvite() {
+    try { invite = await api('/api/me/invite'); q('.slot').textContent = `${invite.rewarded}/${invite.max}`; }
+    catch { q('.slot').textContent = '?'; }
+  }
+
+  async function give(want, { auto = false, fresh = false } = {}) {
+    want = Math.floor(Number(want) || 0);
+    if (want < 1) return status('Nothing stored. Wait for the timer or redeem a code.', 'warn');
+    if (busy) return;
+    if (auto && siteBusy()) { for (let i = 0; i < 40 && siteBusy(); i++) await sleep(50); }
+
+    if (!fresh) await refresh();
+    const avail = total();
+    if (avail < 1) return status('Nothing stored. Wait for the timer or redeem a code.', 'warn');
+    const n = Math.min(want, avail), short = want > n;
+
+    busy = true; goBtn.disabled = true; status(`Opening ${n}…`);
+    try {
+      let r;
+      try { r = await api('/api/packs/open', { method: 'POST', body: { requestId: crypto.randomUUID(), count: n } }); }
+      catch (e) {
+        if (e.status !== 409) throw e;
+        await refresh();
+        const left = total();
+        if (left < 1) { status('Packs were spent elsewhere; nothing left.', 'warn'); return; }
+        r = await api('/api/packs/open', { method: 'POST', body: { requestId: crypto.randomUUID(), count: Math.min(n, left) } });
+      }
+      const cards = r.cards || [];
+      window.demongachaLast = r;
+      if (cards[0] !== undefined) console.log('[DemonGacha Mod] first card of this pull:', cards[0]);
+      try { showPull(cards); } catch (err) { console.warn('[DemonGacha Mod] card display failed', err); }
+      const opened = Number.isFinite(r.opened) ? r.opened : Math.round(cards.length / 5);
+      stats.packs += opened; stats.cards += cards.length; paint();
+      if (r.packState) { packState = r.packState; paintStored(); }
+      status(`Opened ${opened} → ${cards.length} cards.${short ? ` Asked ${want}, only ${avail} stored.` : ''}`, short ? 'warn' : 'ok');
+      log(`+${opened} packs, ${cards.length} cards`);
+    } catch (e) {
+      status(e.status === 409 ? 'No packs available.' : e.message, e.status === 409 ? 'warn' : 'err');
+      log(`error: ${e.message}`);
+    } finally { busy = false; goBtn.disabled = false; if (!auto) refresh(); }
+  }
+
+  async function redeem(code) {
+    code = (code || '').trim();
+    if (!code) return status('Type a code.', 'warn');
+    try {
+      const r = await api('/api/redeem', { method: 'POST', body: { code } });
+      if (r.packState) { packState = r.packState; paintStored(); }
+      status(`"${code}" worked: +${r.packs} bonus packs.`, 'ok');
+      log(`code ${code} → +${r.packs}`);
+      refresh();
+    } catch (e) { status(`"${code}": ${e.message}`, 'warn'); log(`code ${code} → ${e.message}`); }
+  }
+
+  async function claimGift() {
+    try {
+      if (!(await api('/api/holiday/gift'))?.gift) return;
+      const r = await api('/api/holiday/gift', { method: 'POST', body: {} });
+      if (r?.packState) { packState = r.packState; paintStored(); }
+      log('reindeer present claimed (+1)'); status('Reindeer present: +1 bonus pack.', 'ok');
+    } catch {}
+  }
+  async function claimQuest() {
+    try {
+      const h = await api('/api/holiday');
+      if (!h?.open || !h.ready) return;
+      const r = await api('/api/holiday/claim', { method: 'POST', body: {} });
+      if (r?.packState) { packState = r.packState; paintStored(); }
+      log(`quest packs claimed (+${r.packs})`); status(`+${r.packs} quest packs.`, 'ok');
+    } catch {}
+  }
+
+  goBtn.addEventListener('click', async () => { await refresh(); give(total(), { fresh: true }); });
+  codeIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') redeem(codeIn.value); });
+  q('.one-code').addEventListener('click', () => redeem(codeIn.value));
+  q('.all-codes').addEventListener('click', async () => { for (const c of CODES) await redeem(c); });
+  q('.copy').addEventListener('click', async () => {
+    const link = `${location.origin}/?ref=${invite?.code || ''}`;
+    try { await navigator.clipboard.writeText(link); status('Invite link copied.', 'ok'); } catch { status(link, 'warn'); }
+  });
+
+  let tick = 0;
+  setInterval(() => {
+    tick++;
+    if (tick % 16 === 0 && cfg.autoGift) claimGift();
+    if (tick % 16 === 8 && cfg.autoQuest) claimQuest();
+    if (tick % 8 === 0 && !busy) refresh();
+  }, 15000);
+
+  setInterval(async () => {
+    if (!cfg.autoOpen || busy || siteBusy()) return;
+    await refresh();
+    if (total() > 0) await give(total(), { auto: true, fresh: true });
+  }, 2000);
+
+  setTimeout(() => { refresh(); loadInvite(); }, 1000);
+  window.demongachaGive = give;
+  log('loaded');
+})();
